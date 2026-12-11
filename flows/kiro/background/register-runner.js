@@ -569,7 +569,9 @@
       });
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: KIRO_REGISTER_INJECT_FILES,
+        files: (typeof self !== 'undefined' && self.MultiPageBrowserCompat?.withCompatFiles)
+          ? self.MultiPageBrowserCompat.withCompatFiles(KIRO_REGISTER_INJECT_FILES)
+          : KIRO_REGISTER_INJECT_FILES,
       });
       await sleepWithStop(250);
       return true;

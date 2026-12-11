@@ -348,7 +348,9 @@
         });
         await chrome.scripting.executeScript({
           target: { tabId, frameIds: [frameId] },
-          files: PLUS_CHECKOUT_INJECT_FILES,
+          files: (typeof self !== 'undefined' && self.MultiPageBrowserCompat?.withCompatFiles)
+            ? self.MultiPageBrowserCompat.withCompatFiles(PLUS_CHECKOUT_INJECT_FILES)
+            : PLUS_CHECKOUT_INJECT_FILES,
         });
       } catch {
         // If the frame was already injected or navigated mid-injection, ping once more below.

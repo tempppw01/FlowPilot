@@ -20,6 +20,16 @@
 
     const pendingCommands = new Map();
 
+    // Prepend the browser-compat shim to every dynamically injected file list so
+    // the namespace alias is in place before the injected modules run.
+    function withBrowserCompatFiles(files) {
+      const list = Array.isArray(files) ? files : [];
+      if (typeof self !== 'undefined' && self.MultiPageBrowserCompat?.withCompatFiles) {
+        return self.MultiPageBrowserCompat.withCompatFiles(list);
+      }
+      return list;
+    }
+
     function resolveCanonicalSource(source) {
       if (sourceRegistry?.resolveCanonicalSource) {
         return sourceRegistry.resolveCanonicalSource(source);
@@ -581,7 +591,7 @@
 
           await chrome.scripting.executeScript({
             target: { tabId },
-            files: inject,
+            files: withBrowserCompatFiles(inject),
           });
         } catch (err) {
           lastError = err;
@@ -766,7 +776,7 @@
           }
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
-            files: options.inject,
+            files: withBrowserCompatFiles(options.inject),
           });
         }
 
@@ -820,7 +830,7 @@
             }
             await chrome.scripting.executeScript({
               target: { tabId },
-              files: options.inject,
+              files: withBrowserCompatFiles(options.inject),
             });
             await sleepOrStop(500);
           }
@@ -852,7 +862,7 @@
           }
           await chrome.scripting.executeScript({
             target: { tabId },
-            files: options.inject,
+            files: withBrowserCompatFiles(options.inject),
           });
         }
 
@@ -880,7 +890,7 @@
         }
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          files: options.inject,
+          files: withBrowserCompatFiles(options.inject),
         });
       }
 

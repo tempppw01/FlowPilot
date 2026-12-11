@@ -2916,14 +2916,20 @@ function callChromeProxySettings(method, details) {
     return Promise.reject(new Error('当前浏览器不支持扩展代理 API'));
   }
   return new Promise((resolve, reject) => {
-    proxySettings[method](details, () => {
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    const finish = () => { if (!settled) { settled = true; resolve(true); } };
+    // Chrome invokes the callback; Firefox only returns a Promise and would
+    // never call it, so settle on whichever arrives first.
+    const pending = proxySettings[method](details, () => {
       const lastError = chrome.runtime?.lastError;
       if (lastError) {
-        reject(new Error(lastError.message || String(lastError)));
+        fail(new Error(lastError.message || String(lastError)));
         return;
       }
-      resolve(true);
+      finish();
     });
+    if (pending && typeof pending.then === 'function') pending.then(finish, fail);
   });
 }
 
@@ -2933,14 +2939,18 @@ function getChromeProxySettings(details = { incognito: false }) {
     return Promise.reject(new Error('当前浏览器不支持扩展代理 API'));
   }
   return new Promise((resolve, reject) => {
-    proxySettings.get(details, (value) => {
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+    const finish = (value) => { if (!settled) { settled = true; resolve(value || {}); } };
+    const pending = proxySettings.get(details, (value) => {
       const lastError = chrome.runtime?.lastError;
       if (lastError) {
-        reject(new Error(lastError.message || String(lastError)));
+        fail(new Error(lastError.message || String(lastError)));
         return;
       }
-      resolve(value || {});
+      finish(value);
     });
+    if (pending && typeof pending.then === 'function') pending.then(finish, fail);
   });
 }
 
@@ -3097,10 +3107,14 @@ async function clearIpProxyNetworkState() {
   try {
     if (chrome.webRequest?.handlerBehaviorChanged) {
       await new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
         try {
-          chrome.webRequest.handlerBehaviorChanged(() => resolve());
+          // Chrome invokes the callback; Firefox only returns a Promise.
+          const pending = chrome.webRequest.handlerBehaviorChanged(() => done());
+          if (pending && typeof pending.then === 'function') pending.then(done, done);
         } catch {
-          resolve();
+          done();
         }
       });
     }

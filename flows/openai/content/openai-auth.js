@@ -7165,6 +7165,56 @@ function getStep8State() {
   return state;
 }
 
+// Firefox-friendly replacement for the debugger-based CDP click: replay a
+// realistic pointer/mouse event sequence so framework handlers that ignore
+// plain element.click() still fire.
+function dispatchPointerClickSequence(el) {
+  throwIfStopped();
+  if (!el) {
+    throw new Error('无法点击空元素。');
+  }
+  const rect = typeof el.getBoundingClientRect === 'function'
+    ? el.getBoundingClientRect()
+    : { left: 0, top: 0, width: 0, height: 0 };
+  const clientX = Math.round(rect.left + rect.width / 2);
+  const clientY = Math.round(rect.top + rect.height / 2);
+  const mouseInit = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: window,
+    clientX,
+    clientY,
+    button: 0,
+    buttons: 1,
+  };
+  const pointerInit = {
+    ...mouseInit,
+    pointerId: 1,
+    pointerType: 'mouse',
+    isPrimary: true,
+    width: 1,
+    height: 1,
+    pressure: 0.5,
+  };
+  const hasPointerEvent = typeof PointerEvent === 'function';
+  const dispatch = (type, Ctor, init) => {
+    try {
+      el.dispatchEvent(new Ctor(type, init));
+    } catch (_) { /* best effort */ }
+  };
+  if (hasPointerEvent) {
+    dispatch('pointerover', PointerEvent, pointerInit);
+    dispatch('pointerenter', PointerEvent, { ...pointerInit, bubbles: false });
+  }
+  if (hasPointerEvent) dispatch('pointerdown', PointerEvent, pointerInit);
+  dispatch('mousedown', MouseEvent, mouseInit);
+  if (hasPointerEvent) dispatch('pointerup', PointerEvent, { ...pointerInit, buttons: 0 });
+  dispatch('mouseup', MouseEvent, { ...mouseInit, buttons: 0 });
+  dispatch('click', MouseEvent, { ...mouseInit, buttons: 0 });
+  console.log(LOG_PREFIX, `已通过 pointer 事件序列点击: ${el.tagName}`);
+}
+
 async function step8_triggerContinue(payload = {}) {
   const visibleStep = Math.floor(Number(payload?.visibleStep) || 0) || 9;
   const strategy = payload?.strategy || 'requestSubmit';
@@ -7186,6 +7236,9 @@ async function step8_triggerContinue(payload = {}) {
       break;
     case 'dispatchClick':
       simulateClick(continueBtn);
+      break;
+    case 'pointerClick':
+      dispatchPointerClickSequence(continueBtn);
       break;
     default:
       throw new Error(`未知的 Step ${visibleStep} 触发策略：${strategy}`);

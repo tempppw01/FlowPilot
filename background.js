@@ -10251,6 +10251,17 @@ function isUnrecoverableContentScriptInjectError(error) {
   return /Could not load file/i.test(String(error?.message || error || ''));
 }
 
+// Prepend the browser-compat shim to a dynamically injected file list so the
+// namespace alias is in place before the injected modules run. Falls back to
+// the original list when the shim is unavailable.
+function withBrowserCompatFiles(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (typeof self !== 'undefined' && self.MultiPageBrowserCompat?.withCompatFiles) {
+    return self.MultiPageBrowserCompat.withCompatFiles(list);
+  }
+  return list;
+}
+
 async function ensureContentScriptReadyOnTabUntilStopped(source, tabId, options = {}) {
   const {
     inject = null,
@@ -10284,7 +10295,7 @@ async function ensureContentScriptReadyOnTabUntilStopped(source, tabId, options 
       }
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: inject,
+        files: withBrowserCompatFiles(inject),
       });
     } catch (error) {
       console.warn(LOG_PREFIX, `[ensureContentScriptReadyOnTabUntilStopped] inject failed for ${source}:`, error?.message || error);
@@ -10685,16 +10696,26 @@ async function notifyChromeNotification(payload = {}) {
 
   try {
     await new Promise((resolve) => {
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; resolve(); } };
       try {
-        chrome.notifications.create(notificationId, options, () => {
+        // Chrome invokes the callback; Firefox only returns a Promise and would
+        // never call it, so settle on whichever arrives first.
+        const pending = chrome.notifications.create(notificationId, options, () => {
           if (chrome.runtime?.lastError) {
             console.warn(LOG_PREFIX, '[notification] create failed', chrome.runtime.lastError.message);
           }
-          resolve();
+          done();
         });
+        if (pending && typeof pending.then === 'function') {
+          pending.then(done, (error) => {
+            console.warn(LOG_PREFIX, '[notification] create failed', getErrorMessage(error));
+            done();
+          });
+        }
       } catch (error) {
         console.warn(LOG_PREFIX, '[notification] create failed', getErrorMessage(error));
-        resolve();
+        done();
       }
     });
     return true;
@@ -11913,6 +11934,9 @@ async function humanStepDelay(min = HUMAN_STEP_DELAY_MIN, max = HUMAN_STEP_DELAY
 async function clickWithDebugger(tabId, rect, options = {}) {
   const visibleStep = Math.floor(Number(options.visibleStep) || 0) || 9;
   throwIfStopped();
+  if (typeof STEP8_DEBUGGER_AVAILABLE !== 'undefined' && !STEP8_DEBUGGER_AVAILABLE) {
+    throw new Error(`步骤 ${visibleStep} 的调试器兜底点击不可用（当前浏览器未实现 chrome.debugger）。`);
+  }
   if (!tabId) {
     throw new Error('未找到用于调试点击的认证页面标签页。');
   }
@@ -11989,6 +12013,13 @@ let stopRequested = false;
 // ============================================================
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Let the browser-compat layer own its internal channels (e.g. the
+  // Firefox storage.session bridge) before the normal router sees them.
+  if (typeof self !== 'undefined'
+    && self.MultiPageBrowserCompat?.handleInternalMessage?.(message, sender, sendResponse)) {
+    return true;
+  }
+
   console.log(LOG_PREFIX, `Received: ${message.type} from ${message.source || 'sidepanel'}`, message);
 
   handleMessage(message, sender).then(response => {
@@ -17192,13 +17223,28 @@ const STEP8_CLICK_EFFECT_TIMEOUT_MS = 15000;
 const STEP8_CLICK_RETRY_DELAY_MS = 500;
 const STEP8_READY_WAIT_TIMEOUT_MS = 180000;
 const STEP8_MAX_ROUNDS = 5;
-const STEP8_STRATEGIES = [
+const STEP8_ALL_STRATEGIES = [
   { mode: 'content', strategy: 'requestSubmit', label: 'form.requestSubmit' },
   { mode: 'debugger', label: 'debugger click' },
   { mode: 'content', strategy: 'nativeClick', label: 'element.click' },
   { mode: 'content', strategy: 'dispatchClick', label: 'dispatch click' },
   { mode: 'debugger', label: 'debugger click retry' },
 ];
+
+// Firefox has no chrome.debugger (no CDP), so the debugger strategies can never
+// succeed. Drop them there and fall back to the synthetic content-script click
+// strategies, which stay valid on both browsers.
+const STEP8_DEBUGGER_AVAILABLE = typeof chrome?.debugger?.attach === 'function'
+  && typeof chrome?.debugger?.sendCommand === 'function'
+  && !chrome.debugger.__flowPilotUnsupported;
+const STEP8_STRATEGIES = STEP8_DEBUGGER_AVAILABLE
+  ? STEP8_ALL_STRATEGIES
+  : [
+    { mode: 'content', strategy: 'requestSubmit', label: 'form.requestSubmit' },
+    { mode: 'content', strategy: 'nativeClick', label: 'element.click' },
+    { mode: 'content', strategy: 'pointerClick', label: 'pointer events' },
+    { mode: 'content', strategy: 'dispatchClick', label: 'dispatch click' },
+  ];
 
 function setWebNavListener(listener) {
   webNavListener = listener;
