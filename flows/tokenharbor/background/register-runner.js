@@ -3,6 +3,9 @@
 })(typeof self !== 'undefined' ? self : globalThis, function createBackgroundTokenHarborRegisterRunnerModule() {
   const SOURCE_ID = 'tokenharbor-register-page';
   const SIGNUP_URL = 'https://tokenharbor.ai/login?mode=signup';
+  const DASHBOARD_URL = 'https://tokenharbor.ai/dashboard';
+  const API_KEYS_URL = 'https://tokenharbor.ai/dashboard/api-keys';
+  const API_KEYS_FILE_NAME = 'FlowPilot/tokenharbor-api-keys.txt';
   const INJECT_FILES = ['flows/openai/index.js', 'flows/kiro/index.js', 'flows/grok/index.js', 'flows/claude/index.js', 'flows/devin/index.js', 'flows/tokenharbor/index.js', 'flows/index.js', 'core/flow-kernel/flow-registry.js', 'core/flow-kernel/source-registry.js', 'flows/tokenharbor/content/register-page.js'];
   const LINK_MAX_ATTEMPTS = 30;
   const LINK_INTERVAL_MS = 5000;
@@ -14,7 +17,34 @@
   function clean(value) { return String(value ?? '').trim(); }
   function errorText(error) { return error instanceof Error ? error.message : clean(error) || 'Unknown error'; }
   function createTokenHarborRegisterRunner(deps = {}) {
-    const { addLog = async () => {}, chrome = globalThis.chrome, completeNodeFromBackground, ensureContentScriptReadyOnTab = null, fetchGeneratedEmail = null, generatePassword = null, getState = async () => ({}), getTabId = async () => null, isTabAlive = async () => false, markCurrentRegistrationAccountUsed = null, pollFlowVerificationCode = null, pollSmsBowerMailLink = null, queryTabsInAutomationWindow = null, registerTab = async () => {}, resolveSignupEmailForFlow = null, reuseOrCreateTab = async () => null, sendToContentScriptResilient = null, setState = async () => {}, sleepWithStop = async (ms) => new Promise((resolve) => setTimeout(resolve, ms)), throwIfStopped = () => {}, waitForTabStableComplete = null, setPasswordState = async () => {}, SMSBOWER_MAIL_PROVIDER = 'smsbower-mail', SMSBOWER_MAIL_SERVICE_CODE = 'acz', TOKENHARBOR_REGISTER_INJECT_FILES = INJECT_FILES } = deps;
+    const {
+      addLog = async () => {},
+      chrome = globalThis.chrome,
+      completeNodeFromBackground,
+      ensureContentScriptReadyOnTab = null,
+      fetchGeneratedEmail = null,
+      generatePassword = null,
+      getState = async () => ({}),
+      getTabId = async () => null,
+      isTabAlive = async () => false,
+      markCurrentRegistrationAccountUsed = null,
+      pollFlowVerificationCode = null,
+      pollSmsBowerMailLink = null,
+      pollCustomMailLink = null,
+      queryTabsInAutomationWindow = null,
+      registerTab = async () => {},
+      resolveSignupEmailForFlow = null,
+      reuseOrCreateTab = async () => null,
+      sendToContentScriptResilient = null,
+      setState = async () => {},
+      setPasswordState = async () => {},
+      sleepWithStop = async (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      throwIfStopped = () => {},
+      waitForTabStableComplete = null,
+      SMSBOWER_MAIL_PROVIDER = 'smsbower-mail',
+      SMSBOWER_MAIL_SERVICE_CODE = 'acz',
+      TOKENHARBOR_REGISTER_INJECT_FILES = INJECT_FILES,
+    } = deps;
     async function log(message, level = 'info', nodeId = '') { await addLog(message, level, nodeId ? { nodeId } : {}); }
     async function complete(nodeId, patch = {}) { await setState(patch); await completeNodeFromBackground(nodeId, patch); }
     async function getTab(state = {}, openIfMissing = false) {
@@ -54,6 +84,34 @@
       if (result?.error) throw new Error(result.error);
       if (result?.needsHuman) throw new Error('Token Harbor 页面要求完成人机验证，请在注册页完成验证后重试当前步骤。');
       return result || {};
+    }
+    async function saveApiKeysFile(keys = []) {
+      if (typeof chrome?.downloads?.download !== 'function') return '';
+      const url = `data:text/plain;charset=utf-8,${encodeURIComponent(keys.join('\n'))}`;
+      const downloadId = await chrome.downloads.download({ url, filename: API_KEYS_FILE_NAME, conflictAction: 'overwrite', saveAs: false });
+      let filePath = API_KEYS_FILE_NAME;
+      try {
+        if (typeof chrome.downloads.search === 'function' && downloadId !== undefined) {
+          const items = await chrome.downloads.search({ id: downloadId });
+          if (items?.[0]?.filename) filePath = items[0].filename;
+        }
+      } catch {
+        // 查询真实路径失败时保留相对文件名，不影响文件写入结果。
+      }
+      return filePath;
+    }
+    async function loadPersistedApiKeys() {
+      if (typeof chrome?.storage?.local?.get !== 'function') return [];
+      try {
+        const stored = await chrome.storage.local.get('tokenHarborApiKeys');
+        return Array.isArray(stored?.tokenHarborApiKeys) ? stored.tokenHarborApiKeys.map(clean).filter(Boolean) : [];
+      } catch {
+        return [];
+      }
+    }
+    async function persistApiKeysList(keys = []) {
+      if (typeof chrome?.storage?.local?.set !== 'function') return;
+      try { await chrome.storage.local.set({ tokenHarborApiKeys: keys }); } catch {}
     }
     async function clearTokenHarborCookies(nodeId) {
       const cookies = chrome?.cookies;
@@ -97,7 +155,8 @@
       const current = { ...(await getState()), ...state };
       try {
         if (nodeId === 'tokenharbor-open-signup') {
-          current.mailProvider = SMSBOWER_MAIL_PROVIDER; current.smsbowerMailServiceCode = SMSBOWER_MAIL_SERVICE_CODE;
+          if (!clean(current.mailProvider)) current.mailProvider = SMSBOWER_MAIL_PROVIDER;
+          if (clean(current.mailProvider).toLowerCase() === SMSBOWER_MAIL_PROVIDER) current.smsbowerMailServiceCode = SMSBOWER_MAIL_SERVICE_CODE;
           await clearTokenHarborCookies(nodeId);
           const tabId = await reuseOrCreateTab(SOURCE_ID, SIGNUP_URL, { inject: TOKENHARBOR_REGISTER_INJECT_FILES, injectSource: SOURCE_ID });
           if (!Number.isInteger(tabId)) throw new Error('无法打开 Token Harbor 注册页。');
@@ -107,43 +166,102 @@
         }
         if (nodeId === 'tokenharbor-submit-signup') {
           const tabId = await getTab(current); if (chrome?.tabs?.update) await chrome.tabs.update(tabId, { active: true }).catch(() => {}); await ready(tabId);
-          if (typeof fetchGeneratedEmail !== 'function') throw new Error('Token Harbor 注册缺少共享邮箱生成能力。');
+          const mailProvider = clean(current.mailProvider).toLowerCase() || SMSBOWER_MAIL_PROVIDER;
+          const useSmsBower = mailProvider === SMSBOWER_MAIL_PROVIDER;
+          const useIcloud = mailProvider === 'icloud';
           const configuredEmail = clean(current.email).toLowerCase();
-          const useIcloud = clean(current.emailGenerator).toLowerCase() === 'icloud';
-          const mailProvider = useIcloud ? 'icloud' : SMSBOWER_MAIL_PROVIDER;
-          const emailState = { ...current, mailProvider, ...(useIcloud ? {} : { smsbowerMailServiceCode: SMSBOWER_MAIL_SERVICE_CODE }) };
-          const emailOptions = { generateNew: !configuredEmail, preserveAccountIdentity: true, mailProvider, generator: useIcloud ? 'icloud' : SMSBOWER_MAIL_PROVIDER };
-          if (!useIcloud) emailOptions.smsbowerMailServiceCode = SMSBOWER_MAIL_SERVICE_CODE;
-          const email = clean(await fetchGeneratedEmail(emailState, emailOptions)).toLowerCase();
+          const providerExtras = useSmsBower ? { smsbowerMailServiceCode: SMSBOWER_MAIL_SERVICE_CODE } : {};
+          const emailState = { ...current, mailProvider, ...providerExtras };
+          const configuredGenerator = clean(current.emailGenerator).toLowerCase();
+          const emailGenerator = useSmsBower
+            ? SMSBOWER_MAIL_PROVIDER
+            : (useIcloud ? 'icloud' : configuredGenerator);
+          const emailOptions = {
+            generateNew: !configuredEmail,
+            preserveAccountIdentity: true,
+            mailProvider,
+            generator: emailGenerator,
+            ...providerExtras,
+          };
+          let email = configuredEmail;
+          if (!email) {
+            // IMAP 只负责收信（域名地址转发到该邮箱），注册邮箱必须来自用户配置的生成器。
+            if (!emailGenerator || emailGenerator === 'manual' || emailGenerator === 'custom') {
+              throw new Error('Token Harbor 注册需要先设置邮箱生成方式（例如 Cloudflare 自定义域名），用转发到邮箱服务的域名地址注册。');
+            }
+            if (typeof fetchGeneratedEmail !== 'function') throw new Error('Token Harbor 注册缺少共享邮箱生成能力。');
+            email = clean(await fetchGeneratedEmail(emailState, emailOptions)).toLowerCase();
+          }
           if (!email) throw new Error('未能从邮箱配置获取 Token Harbor 注册邮箱。');
           let password = clean(current.password || current.customPassword);
           if (password.length < 12 || new TextEncoder().encode(password).length > 72) password = clean(typeof generatePassword === 'function' ? generatePassword() : '');
           if (!password || password.length < 12 || new TextEncoder().encode(password).length > 72) throw new Error('无法生成符合 Token Harbor 要求的密码（至少 12 个字符且不超过 72 字节）。');
-          const providerState = { mailProvider, ...(useIcloud ? {} : { smsbowerMailServiceCode: SMSBOWER_MAIL_SERVICE_CODE }) };
-          await setState({ ...providerState, email, emailGenerator: useIcloud ? 'icloud' : SMSBOWER_MAIL_PROVIDER, accountIdentifierType: 'email', accountIdentifier: email });
+          const providerState = { mailProvider, ...providerExtras };
+          await setState({ ...providerState, email, emailGenerator, accountIdentifierType: 'email', accountIdentifier: email });
           const result = await command(nodeId, 'submit-signup', { email, password }); const requestedAt = Date.now(); await setPasswordState(password);
-          await setState({ ...providerState, email, emailGenerator: useIcloud ? 'icloud' : SMSBOWER_MAIL_PROVIDER, accountIdentifierType: 'email', accountIdentifier: email });
-          const patch = { email, tokenHarborEmail: email, ...providerState, emailGenerator: useIcloud ? 'icloud' : SMSBOWER_MAIL_PROVIDER, accountIdentifierType: 'email', accountIdentifier: email, tokenHarborVerificationRequestedAt: requestedAt, tokenHarborRegistrationStatus: 'verification_pending', tokenHarborPageUrl: result.url || '' };
+          await setState({ ...providerState, email, emailGenerator, accountIdentifierType: 'email', accountIdentifier: email });
+          const patch = { email, tokenHarborEmail: email, ...providerState, emailGenerator, accountIdentifierType: 'email', accountIdentifier: email, tokenHarborVerificationRequestedAt: requestedAt, tokenHarborRegistrationStatus: 'verification_pending', tokenHarborPageUrl: result.url || '' };
           await log(`步骤 2：已提交 Token Harbor 注册信息（${email}），邀请码留空。`, 'ok', nodeId); await complete(nodeId, patch); return;
+        }
+        if (nodeId === 'tokenharbor-enable-free-models') {
+          const isDashboardUrl = (url) => /^https:\/\/(?:www\.)?tokenharbor\.ai\/(?:dashboard|account)(?:[/?#]|$)/i.test(clean(url));
+          let tabId = await getTab(current, true);
+          let openedTab = chrome?.tabs?.get ? await chrome.tabs.get(tabId).catch(() => null) : null;
+          // 注册点击后若仍停在注册页，先等页面自行跳转，避免主动导航打断仍在提交中的注册请求。
+          if (/\/login(?:[/?#]|$)/i.test(clean(openedTab?.url))) {
+            const settleStartedAt = Date.now();
+            while (!isDashboardUrl(openedTab?.url) && chrome?.tabs?.get && Date.now() - settleStartedAt < 20000) {
+              await sleepWithStop(500);
+              openedTab = await chrome.tabs.get(tabId).catch(() => null);
+            }
+          }
+          const onDashboard = isDashboardUrl(openedTab?.url);
+          if (!onDashboard && chrome?.tabs?.update) await chrome.tabs.update(tabId, { url: DASHBOARD_URL, active: true }).catch(() => {});
+          else if (!onDashboard) tabId = Number(await reuseOrCreateTab(SOURCE_ID, DASHBOARD_URL, { inject: TOKENHARBOR_REGISTER_INJECT_FILES, injectSource: SOURCE_ID })) || tabId;
+          await registerTab(SOURCE_ID, tabId);
+          await ready(tabId);
+          let result = null;
+          try { result = await command(nodeId, 'enable-free-models'); }
+          catch (error) { await log(`步骤 3：处理“Enable free models”弹窗失败：${errorText(error)}`, 'warn', nodeId); }
+          const freeModelsEnabled = Boolean(result?.freeModelsEnabled);
+          if (freeModelsEnabled) await log('步骤 3：已点击 “Enable free models”。', 'ok', nodeId);
+          else await log('步骤 3：未检测到 “Enable free models” 弹窗（可能已启用或稍后可手动启用），继续后续步骤。', 'warn', nodeId);
+          await complete(nodeId, { tokenHarborFreeModelsEnabled: freeModelsEnabled, tokenHarborRegistrationStatus: 'free_models_ready' }); return;
         }
         if (nodeId === 'tokenharbor-fetch-verification-link') {
           const email = clean(current.tokenHarborEmail || current.email).toLowerCase(); if (!email) throw new Error('缺少 Token Harbor 注册邮箱，请先执行步骤 2。');
+          await log('步骤 4：正在等待邮箱收到验证链接（通常需要 3-60 秒）...', 'info', nodeId);
           let polled;
-          if (clean(current.emailGenerator).toLowerCase() === 'icloud' || clean(current.mailProvider).toLowerCase() === 'icloud') {
+          const provider = clean(current.mailProvider).toLowerCase() || SMSBOWER_MAIL_PROVIDER;
+          const pollState = { ...current, mailProvider: provider, activeFlowId: 'tokenharbor', flowId: 'tokenharbor', email, tokenHarborEmail: email };
+          if (clean(current.emailGenerator).toLowerCase() === 'icloud' || provider === 'icloud') {
             if (typeof pollFlowVerificationCode !== 'function') throw new Error('Token Harbor iCloud 邮箱链接轮询能力不可用。');
-            polled = await pollFlowVerificationCode({ actionLabel: 'Token Harbor 邮箱验证链接', flowId: 'tokenharbor', nodeId, state: { ...current, mailProvider: 'icloud', activeFlowId: 'tokenharbor', email, tokenHarborEmail: email }, step: 3 });
-          } else {
+            polled = await pollFlowVerificationCode({ actionLabel: 'Token Harbor 邮箱验证链接', flowId: 'tokenharbor', nodeId, state: { ...pollState, mailProvider: 'icloud' }, step: 3 });
+          } else if (provider === 'imap' || provider === 'custom') {
+            if (typeof pollCustomMailLink !== 'function') throw new Error('Token Harbor IMAP/自定义邮箱链接轮询能力不可用。');
+            polled = await pollCustomMailLink(3, pollState, {
+              actionLabel: 'Token Harbor 邮箱验证链接',
+              hostFilters: ['tokenharbor.ai', 'www.tokenharbor.ai'],
+              linkPathPattern: '^/verify-email/?$',
+              targetEmail: email,
+              intervalMs: LINK_INTERVAL_MS,
+              maxAttempts: LINK_MAX_ATTEMPTS,
+            });
+          } else if (provider === SMSBOWER_MAIL_PROVIDER) {
             if (typeof pollSmsBowerMailLink !== 'function') throw new Error('Token Harbor 邮箱链接验证需要 SMSBower TempMail 能力。');
             if (!current.currentSmsBowerMailActivation?.id) throw new Error('未找到 SMSBower TempMail 邮箱激活记录；请重新执行步骤 2。');
-            polled = await pollSmsBowerMailLink(3, { ...current, mailProvider: SMSBOWER_MAIL_PROVIDER, activeFlowId: 'tokenharbor', flowId: 'tokenharbor', email, tokenHarborEmail: email }, { actionLabel: 'Token Harbor 邮箱验证链接', hostFilters: ['tokenharbor.ai'], targetEmail: email, intervalMs: LINK_INTERVAL_MS, maxAttempts: LINK_MAX_ATTEMPTS });
+            polled = await pollSmsBowerMailLink(3, pollState, { actionLabel: 'Token Harbor 邮箱验证链接', hostFilters: ['tokenharbor.ai'], targetEmail: email, intervalMs: LINK_INTERVAL_MS, maxAttempts: LINK_MAX_ATTEMPTS });
+          } else {
+            if (typeof pollFlowVerificationCode !== 'function') throw new Error('Token Harbor 邮箱链接轮询能力不可用。');
+            polled = await pollFlowVerificationCode({ actionLabel: 'Token Harbor 邮箱验证链接', flowId: 'tokenharbor', nodeId, state: pollState, step: 3 });
           }
           const link = clean(polled?.link || polled?.url); if (!link) throw new Error('未能从邮件中获取 Token Harbor 验证链接。');
           const parsed = new URL(link); if (parsed.protocol !== 'https:' || !['tokenharbor.ai', 'www.tokenharbor.ai'].includes(parsed.hostname) || !/^\/verify-email\/?$/.test(parsed.pathname)) throw new Error('邮件中的链接不是受信任的 Token Harbor 邮箱验证链接。');
           const patch = { tokenHarborVerificationLink: link, tokenHarborVerificationMessageId: clean(polled?.messageId || polled?.mailId), tokenHarborRegistrationStatus: 'verification_link_received' };
-          await log('步骤 3：已获取 Token Harbor 邮箱验证链接。', 'ok', nodeId); await complete(nodeId, patch); return;
+          await log('步骤 4：已获取 Token Harbor 邮箱验证链接。', 'ok', nodeId); await complete(nodeId, patch); return;
         }
         if (nodeId === 'tokenharbor-open-verification-link') {
-          const link = clean(current.tokenHarborVerificationLink); if (!link) throw new Error('缺少 Token Harbor 验证链接，请先执行步骤 3。');
+          const link = clean(current.tokenHarborVerificationLink); if (!link) throw new Error('缺少 Token Harbor 验证链接，请先执行步骤 4。');
           const parsed = new URL(link); if (parsed.protocol !== 'https:' || !['tokenharbor.ai', 'www.tokenharbor.ai'].includes(parsed.hostname) || !/^\/verify-email\/?$/.test(parsed.pathname)) throw new Error('Token Harbor 验证链接无效或不受信任。');
           const tabId = await getTab(current, true); await registerTab(SOURCE_ID, tabId);
           if (chrome?.tabs?.update) await chrome.tabs.update(tabId, { url: link, active: true }); else await reuseOrCreateTab(SOURCE_ID, link, { inject: TOKENHARBOR_REGISTER_INJECT_FILES, injectSource: SOURCE_ID });
@@ -160,7 +278,31 @@
           if (!verificationSucceeded) throw new Error(`尚未确认邮箱验证成功（当前页面：${resultUrl || '未知'}）；请检查验证结果后重试。`);
           const patch = { tokenHarborRegistrationStatus: 'verified', tokenHarborVerifiedAt: Date.now() };
           if (typeof markCurrentRegistrationAccountUsed === 'function') await markCurrentRegistrationAccountUsed({ ...current, ...patch }, { logPrefix: 'Token Harbor 注册成功', level: 'ok' });
-          await log('步骤 4：已打开 Token Harbor 验证链接。', 'ok', nodeId); await complete(nodeId, patch); return;
+          await log('步骤 5：已打开 Token Harbor 验证链接。', 'ok', nodeId); await complete(nodeId, patch); return;
+        }
+        if (nodeId === 'tokenharbor-create-api-key') {
+          let tabId = await getTab(current, true);
+          if (chrome?.tabs?.update) await chrome.tabs.update(tabId, { url: API_KEYS_URL, active: true }).catch(() => {});
+          else tabId = Number(await reuseOrCreateTab(SOURCE_ID, API_KEYS_URL, { inject: TOKENHARBOR_REGISTER_INJECT_FILES, injectSource: SOURCE_ID })) || tabId;
+          await registerTab(SOURCE_ID, tabId);
+          await ready(tabId);
+          const emailLocal = clean(current.tokenHarborEmail || current.email).split('@')[0];
+          const apiKeyLabel = clean(current.tokenHarborApiKeyLabel) || (emailLocal ? `FlowPilot ${emailLocal}` : '');
+          const result = await command(nodeId, 'create-api-key', { label: apiKeyLabel });
+          const apiKey = clean(result?.apiKey);
+          if (!apiKey) throw new Error('已打开 API keys 页面并填写 key 名称，但未能创建或读取 Token Harbor API key。');
+          const stateKeys = Array.isArray(current.tokenHarborApiKeys) ? current.tokenHarborApiKeys.map(clean).filter(Boolean) : [];
+          const persistedKeys = await loadPersistedApiKeys();
+          const keys = [...new Set([...persistedKeys, ...stateKeys, apiKey])];
+          await persistApiKeysList(keys);
+          let savedFilePath = '';
+          try { savedFilePath = await saveApiKeysFile(keys); }
+          catch (error) { await log(`步骤 6：写入本地 key 文件失败：${errorText(error)}`, 'warn', nodeId); }
+          const patch = { tokenHarborApiKey: apiKey, tokenHarborApiKeys: keys, tokenHarborApiKeyLabel: clean(result?.label) || apiKeyLabel, tokenHarborApiKeyCreatedAt: Date.now(), tokenHarborApiKeyFile: savedFilePath, tokenHarborRegistrationStatus: 'api_key_created' };
+          await log(`步骤 6：已创建 Token Harbor API key：${apiKey}`, 'ok', nodeId);
+          if (savedFilePath) await log(`步骤 6：API key 已写入本地文件 ${savedFilePath}，每个 key 一行。`, 'ok', nodeId);
+          else await log('步骤 6：未写入本地 key 文件（缺少 downloads 权限），key 已保存在扩展状态中。', 'warn', nodeId);
+          await complete(nodeId, patch); return;
         }
         throw new Error(`未知 Token Harbor 注册节点：${nodeId || '(empty)'}`);
       } catch (error) { await log(`Token Harbor 注册步骤失败：${errorText(error)}`, 'error', nodeId); throw error; }

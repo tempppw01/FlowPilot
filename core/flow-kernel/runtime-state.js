@@ -234,10 +234,14 @@
 
     function buildFlowState(baseValue = {}, state = {}) {
       const baseFlowState = cloneValue(normalizePlainObject(baseValue));
-      return {
+      const next = {
         ...baseFlowState,
-        openai: buildScopedFlowState(baseFlowState, state, 'openai'),
       };
+      // 所有在 FLOW_FIELD_GROUPS 里声明过的流程都需要落盘，否则这些字段会被当作忽略键丢弃。
+      for (const flowId of Object.keys(FLOW_FIELD_GROUPS)) {
+        next[flowId] = buildScopedFlowState(baseFlowState, state, flowId);
+      }
+      return next;
     }
 
     function listFlowFieldNames() {

@@ -221,3 +221,28 @@ test('runtime-state patch preserves canonical nested kiro flow state without pro
   assert.equal(view.flowState.kiro.register.email, 'aws-user@example.com');
   assert.equal(view.flowState.kiro.upload.status, 'uploaded');
 });
+
+test('runtime-state persists declared non-openai flow fields instead of dropping them', () => {
+  const api = loadRuntimeStateApi();
+  const helpers = api.createRuntimeStateHelpers({
+    DEFAULT_ACTIVE_FLOW_ID: 'tokenharbor',
+    defaultNodeStatuses: {},
+  });
+
+  const patch = helpers.buildSessionStatePatch(
+    { activeFlowId: 'tokenharbor' },
+    {
+      activeFlowId: 'tokenharbor',
+      tokenHarborEmail: 'alias@shuaihong.fun',
+      tokenHarborVerificationLink: 'https://tokenharbor.ai/verify-email?token=abc',
+    }
+  );
+  const view = helpers.buildStateView({ ...patch });
+
+  assert.equal(view.tokenHarborEmail, 'alias@shuaihong.fun');
+  assert.equal(view.tokenHarborVerificationLink, 'https://tokenharbor.ai/verify-email?token=abc');
+  assert.equal(
+    view.runtimeState.flowState.tokenharbor.registration.tokenHarborVerificationLink,
+    'https://tokenharbor.ai/verify-email?token=abc'
+  );
+});

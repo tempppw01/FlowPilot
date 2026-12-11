@@ -40,13 +40,13 @@
       },
       'flows/tokenharbor/background/register-runner': {
         sourceId: 'tokenharbor-register-page',
-        commands: ['tokenharbor-fetch-verification-link', 'tokenharbor-open-verification-link'],
+        commands: ['tokenharbor-enable-free-models', 'tokenharbor-fetch-verification-link', 'tokenharbor-open-verification-link', 'tokenharbor-create-api-key'],
       },
     },
     defaultTargetId: 'tokenharbor',
     settingsDefaults: {
       targets: { tokenharbor: {} },
-      autoRun: { stepExecutionRange: { enabled: false, fromStep: 1, toStep: 4 } },
+      autoRun: { stepExecutionRange: { enabled: false, fromStep: 1, toStep: 6 } },
     },
     settingsGroups: {
       'tokenharbor-registration': { id: 'tokenharbor-registration', label: 'Token Harbor 注册', rowIds: [] },

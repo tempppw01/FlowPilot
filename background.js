@@ -6295,7 +6295,23 @@ function getCustomMailHelperBaseUrlForState(state = {}) {
   );
 }
 
-async function requestCustomMailLocalCode(state = {}, pollPayload = {}) {
+function buildCustomMailHelperRequestPayload(state = {}, pollPayload = {}) {
+  return {
+    top: pollPayload.top || 20,
+    targetEmail: pollPayload.targetEmail || '',
+    senderFilters: pollPayload.senderFilters || [],
+    subjectFilters: pollPayload.subjectFilters || [],
+    requiredKeywords: pollPayload.requiredKeywords || [],
+    codePatterns: pollPayload.codePatterns || [],
+    excludeCodes: pollPayload.excludeCodes || [],
+    filterAfterTimestamp: Number(pollPayload.filterAfterTimestamp || 0) || 0,
+    ...(String(state?.mailProvider || '').trim().toLowerCase() === 'imap'
+      ? { imap: getImapConfigForState(state) }
+      : {}),
+  };
+}
+
+async function postCustomMailLocalHelper(state = {}, path = '/code', pollPayload = {}) {
   const requestTimeoutMs = HOTMAIL_LOCAL_HELPER_TIMEOUT_MS;
   const helperBaseUrl = getCustomMailHelperBaseUrlForState(state);
   const controller = new AbortController();
@@ -6303,25 +6319,13 @@ async function requestCustomMailLocalCode(state = {}, pollPayload = {}) {
 
   let response;
   try {
-    response = await fetch(buildCustomMailLocalEndpoint(helperBaseUrl, '/code'), {
+    response = await fetch(buildCustomMailLocalEndpoint(helperBaseUrl, path), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({
-        top: pollPayload.top || 20,
-        targetEmail: pollPayload.targetEmail || '',
-        senderFilters: pollPayload.senderFilters || [],
-        subjectFilters: pollPayload.subjectFilters || [],
-        requiredKeywords: pollPayload.requiredKeywords || [],
-        codePatterns: pollPayload.codePatterns || [],
-        excludeCodes: pollPayload.excludeCodes || [],
-        filterAfterTimestamp: Number(pollPayload.filterAfterTimestamp || 0) || 0,
-        ...(String(state?.mailProvider || '').trim().toLowerCase() === 'imap'
-          ? { imap: getImapConfigForState(state) }
-          : {}),
-      }),
+      body: JSON.stringify(buildCustomMailHelperRequestPayload(state, pollPayload)),
       signal: controller.signal,
     });
   } catch (err) {
@@ -6352,11 +6356,88 @@ async function requestCustomMailLocalCode(state = {}, pollPayload = {}) {
     throw new Error(`自定义邮箱本地助手返回失败：${errorText}`);
   }
 
+  return payload;
+}
+
+async function requestCustomMailLocalCode(state = {}, pollPayload = {}) {
+  const payload = await postCustomMailLocalHelper(state, '/code', pollPayload);
   return {
     code: String(payload?.code || '').trim(),
     message: payload?.message || null,
     usedTimeFallback: Boolean(payload?.usedTimeFallback),
   };
+}
+
+function extractMailLinkFromMessages(messages = [], pollPayload = {}) {
+  const hostFilters = (Array.isArray(pollPayload?.hostFilters) ? pollPayload.hostFilters : [])
+    .map((host) => String(host || '').trim().toLowerCase())
+    .filter(Boolean);
+  const pathPatternSource = String(pollPayload?.linkPathPattern || '').trim();
+  let pathPattern = null;
+  if (pathPatternSource) {
+    try { pathPattern = new RegExp(pathPatternSource, 'i'); } catch { pathPattern = null; }
+  }
+  const targetEmail = String(pollPayload?.targetEmail || '').trim().toLowerCase();
+  for (const message of (Array.isArray(messages) ? messages : [])) {
+    const text = [message?.body?.content, message?.bodyPreview, message?.subject]
+      .filter(Boolean)
+      .join('\n');
+    if (targetEmail) {
+      const recipients = [
+        ...(Array.isArray(message?.to) ? message.to : []),
+        ...(Array.isArray(message?.cc) ? message.cc : []),
+        ...(Array.isArray(message?.deliveredTo) ? message.deliveredTo : []),
+      ].map((item) => String(item || '').trim().toLowerCase());
+      // 转发到 IMAP 邮箱时收件人可能被改写，因此正文里出现目标地址也视为匹配。
+      const mentionsTarget = `${recipients.join(' ')}\n${text}`.toLowerCase().includes(targetEmail);
+      if (recipients.length && !recipients.includes(targetEmail) && !mentionsTarget) continue;
+    }
+    for (const raw of (text.match(/https:\/\/[^\s"'<>）)】\]]+/gi) || [])) {
+      const candidate = raw.replace(/[),.;，。；:：]+$/g, '');
+      try {
+        const url = new URL(candidate);
+        if (hostFilters.length && !hostFilters.includes(url.hostname.toLowerCase())) continue;
+        if (pathPattern && !pathPattern.test(url.pathname)) continue;
+        return { link: candidate, messageId: String(message?.id || '') };
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}
+
+async function pollCustomMailVerificationLink(step, state = {}, pollPayload = {}) {
+  if (!shouldUseCustomMailHelper(state)) {
+    throw new Error(`步骤 ${step}：自定义邮箱当前为手动确认模式，未启用本地助手自动收链接。`);
+  }
+  const intervalMs = Math.max(1000, Number(pollPayload.intervalMs) || 5000);
+  const maxAttempts = Math.max(1, Math.floor(Number(pollPayload.maxAttempts) || 30));
+  const targetEmail = String(pollPayload?.targetEmail || state?.email || '').trim();
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    throwIfStopped();
+    try {
+      await addLog(`步骤 ${step}：正在通过邮箱本地助手轮询验证链接（${attempt}/${maxAttempts}）...`, 'info');
+      const payload = await postCustomMailLocalHelper(state, '/messages', {
+        ...pollPayload,
+        targetEmail,
+      });
+      const found = extractMailLinkFromMessages(payload?.messages, { ...pollPayload, targetEmail });
+      if (found) {
+        await addLog(`步骤 ${step}：已通过邮箱本地助手找到验证链接。`, 'ok');
+        return { ok: true, link: found.link, mailId: found.messageId };
+      }
+      lastError = new Error(`步骤 ${step}：邮箱本地助手暂未返回匹配的验证链接（${attempt}/${maxAttempts}）。`);
+    } catch (err) {
+      lastError = err;
+      await addLog(`步骤 ${step}：邮箱本地助手轮询链接失败：${err?.message || err}`, 'warn');
+    }
+    if (attempt < maxAttempts) {
+      await sleepWithStop(intervalMs);
+    }
+  }
+  throw lastError || new Error(`步骤 ${step}：邮箱轮询结束，但未获取到验证链接。`);
 }
 
 async function pollCustomMailVerificationCode(step, state, pollPayload = {}) {
@@ -11014,10 +11095,12 @@ function hasSavedProgress(statuses = {}, stateOverride = null) {
 function getDownstreamStateResets(step, state = {}) {
   const stepKey = getStepExecutionKeyForState(step, state);
   if (String(stepKey || '').trim().toLowerCase().startsWith('tokenharbor-')) {
-    if (stepKey === 'tokenharbor-open-signup') return { flowStartTime: null, password: null, tokenHarborRegisterTabId: null, tokenHarborEmail: null, tokenHarborVerificationRequestedAt: null, tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborRegistrationStatus: 'idle', tokenHarborVerifiedAt: null };
-    if (stepKey === 'tokenharbor-submit-signup') return { password: null, tokenHarborVerificationRequestedAt: null, tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborRegistrationStatus: 'started', tokenHarborVerifiedAt: null };
-    if (stepKey === 'tokenharbor-fetch-verification-link') return { tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborRegistrationStatus: 'verification_pending', tokenHarborVerifiedAt: null };
-    return { tokenHarborRegistrationStatus: 'verification_link_received', tokenHarborVerifiedAt: null };
+    if (stepKey === 'tokenharbor-open-signup') return { flowStartTime: null, password: null, tokenHarborRegisterTabId: null, tokenHarborEmail: null, tokenHarborVerificationRequestedAt: null, tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborFreeModelsEnabled: null, tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'idle', tokenHarborVerifiedAt: null };
+    if (stepKey === 'tokenharbor-submit-signup') return { password: null, tokenHarborVerificationRequestedAt: null, tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborFreeModelsEnabled: null, tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'started', tokenHarborVerifiedAt: null };
+    if (stepKey === 'tokenharbor-enable-free-models') return { tokenHarborFreeModelsEnabled: null, tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'started', tokenHarborVerifiedAt: null };
+    if (stepKey === 'tokenharbor-fetch-verification-link') return { tokenHarborVerificationLink: null, tokenHarborVerificationMessageId: null, tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'verification_pending', tokenHarborVerifiedAt: null };
+    if (stepKey === 'tokenharbor-open-verification-link') return { tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'verification_link_received', tokenHarborVerifiedAt: null };
+    return { tokenHarborApiKey: null, tokenHarborApiKeyCreatedAt: null, tokenHarborRegistrationStatus: 'verified' };
   }
   if (String(stepKey || '').trim().toLowerCase().startsWith('kiro-')) {
     const kiroResets = typeof kiroStateHelpers?.buildDownstreamResetPatch === 'function'
@@ -15316,6 +15399,7 @@ const devinRegisterRunner = self.MultiPageBackgroundDevinRegisterRunner?.createD
 const tokenHarborRegisterRunner = self.MultiPageBackgroundTokenHarborRegisterRunner?.createTokenHarborRegisterRunner({
   addLog, chrome, completeNodeFromBackground, ensureContentScriptReadyOnTab, fetchGeneratedEmail,
   generatePassword, getTabId, getState, isTabAlive, markCurrentRegistrationAccountUsed, pollFlowVerificationCode: flowMailPollingService?.pollFlowVerificationCode, pollSmsBowerMailLink, queryTabsInAutomationWindow,
+  pollCustomMailLink: pollCustomMailVerificationLink,
   registerTab, resolveSignupEmailForFlow, reuseOrCreateTab, sendToContentScriptResilient, setPasswordState, setState,
   sleepWithStop, throwIfStopped, waitForTabStableComplete,
   SMSBOWER_MAIL_PROVIDER, SMSBOWER_MAIL_SERVICE_CODE: 'acz',
@@ -15585,8 +15669,10 @@ const stepExecutorsByKey = {
   'devin-submit-callback': (state) => devinRegisterRunner.execute(state),
   'tokenharbor-open-signup': (state) => tokenHarborRegisterRunner.execute(state),
   'tokenharbor-submit-signup': (state) => tokenHarborRegisterRunner.execute(state),
+  'tokenharbor-enable-free-models': (state) => tokenHarborRegisterRunner.execute(state),
   'tokenharbor-fetch-verification-link': (state) => tokenHarborRegisterRunner.execute(state),
   'tokenharbor-open-verification-link': (state) => tokenHarborRegisterRunner.execute(state),
+  'tokenharbor-create-api-key': (state) => tokenHarborRegisterRunner.execute(state),
   'claude-open-official-page': (state) => claudeRegisterRunner.executeClaudeOpenOfficialPage(state),
   'claude-wait-official-page': (state) => claudeRegisterRunner.executeClaudeWaitOfficialPageLoaded(state),
   'claude-fill-email': (state) => claudeRegisterRunner.executeClaudeFillEmail(state),
