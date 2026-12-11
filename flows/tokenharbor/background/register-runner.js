@@ -287,7 +287,7 @@
           await registerTab(SOURCE_ID, tabId);
           await ready(tabId);
           const emailLocal = clean(current.tokenHarborEmail || current.email).split('@')[0];
-          const apiKeyLabel = clean(current.tokenHarborApiKeyLabel) || (emailLocal ? `FlowPilot ${emailLocal}` : '');
+          const apiKeyLabel = clean(current.tokenHarborApiKeyLabel) || emailLocal;
           const result = await command(nodeId, 'create-api-key', { label: apiKeyLabel });
           const apiKey = clean(result?.apiKey);
           if (!apiKey) throw new Error('已打开 API keys 页面并填写 key 名称，但未能创建或读取 Token Harbor API key。');

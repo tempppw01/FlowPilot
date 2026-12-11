@@ -3,6 +3,8 @@
   const SOURCE_ID = 'tokenharbor-register-page';
   const LISTENER_SENTINEL = '__multipageTokenHarborRegisterPageListener__';
   const CAPTCHA_PATTERN = /captcha|recaptcha|hcaptcha|turnstile|verify you are human|security challenge|人机验证|安全验证/i;
+  const HUMAN_CHECK_WAIT_TIMEOUT_MS = 10000;
+  const HUMAN_CHECK_POLL_INTERVAL_MS = 500;
   const SUBMIT_STRONG_PATTERN = /^(create account|create|创建账号|创建帐户|注册)$/i;
   const SUBMIT_LOOSE_PATTERN = /^(create account|create|sign up|continue|创建账号|创建帐户|注册|继续)$/i;
   function textOf(el) { return String(el?.innerText || el?.textContent || el?.getAttribute?.('aria-label') || el?.value || '').replace(/\s+/g, ' ').trim(); }
@@ -12,9 +14,18 @@
     return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
   }
   function needsHuman() {
-    if (document.querySelector('iframe[src*="captcha" i], iframe[src*="turnstile" i], [class*="captcha" i], [id*="captcha" i], [class*="turnstile" i]')) return true;
+    if (document.querySelector('iframe[src*="captcha" i], iframe[src*="turnstile" i], iframe[src*="challenges.cloudflare.com" i], [class*="captcha" i], [id*="captcha" i], [class*="turnstile" i], [id*="cf-chl" i], [class*="cf-challenge" i]')) return true;
     const bodyText = String(document.body?.innerText || '');
-    return /(?:complete|solve|pass|finish|请完成|请通过|需要完成).{0,40}(?:captcha|recaptcha|hcaptcha|turnstile|human verification|security challenge|人机验证|安全验证)|(?:captcha|recaptcha|hcaptcha|turnstile|human verification|security challenge|人机验证|安全验证).{0,40}(?:required|is required|to continue|请完成|请通过)/i.test(bodyText);
+    return /(?:complete|solve|pass|finish|请完成|请通过|需要完成).{0,40}(?:captcha|recaptcha|hcaptcha|turnstile|human verification|security challenge|人机验证|安全验证)|(?:captcha|recaptcha|hcaptcha|turnstile|human verification|security challenge|人机验证|安全验证).{0,40}(?:required|is required|to continue|请完成|请通过)|quick human check|keep sign-ups fair|正在验证/i.test(bodyText);
+  }
+  async function waitForHumanCheckToClear(timeoutMs = HUMAN_CHECK_WAIT_TIMEOUT_MS) {
+    if (!needsHuman()) return true;
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    while (Date.now() < deadline) {
+      await sleep(HUMAN_CHECK_POLL_INTERVAL_MS);
+      if (!needsHuman()) return true;
+    }
+    return !needsHuman();
   }
   function setValue(el, value) {
     const proto = typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement
@@ -91,7 +102,7 @@
   function buildDefaultApiKeyLabel() {
     const now = new Date();
     const pad = (value) => String(value).padStart(2, '0');
-    return `FlowPilot ${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
   }
   function findApiKeyLabelInput() {
     const inputs = [...document.querySelectorAll('input:not([type="hidden"]), textarea')].filter(visible);
@@ -146,16 +157,13 @@
     else if (typeof form?.requestSubmit === 'function') form.requestSubmit();
     else return false;
 
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline) {
-      await sleep(300);
-      if (!isStillOnSignupForm(startUrl)) return true;
-      if (button && button.isConnected === false) return true;
-      if (button && (
-        button.disabled
-        || String(button.getAttribute?.('aria-disabled') || '').toLowerCase() === 'true'
-        || String(button.getAttribute?.('aria-busy') || '').toLowerCase() === 'true'
-      )) return true;
+    if (await waitForSignupSubmitProgress(button, startUrl, 4000)) return true;
+
+    // 注册页可能弹出 Cloudflare 人机校验，通常 2-5 秒自动通过；等它放行后再补一次提交。
+    if (needsHuman() && await waitForHumanCheckToClear(HUMAN_CHECK_WAIT_TIMEOUT_MS)) {
+      if (button && button.isConnected !== false) click(button);
+      else if (typeof form?.requestSubmit === 'function') form.requestSubmit();
+      if (await waitForSignupSubmitProgress(button, startUrl, 6000)) return true;
     }
 
     // 按钮点击没生效时，直接提交表单兜底。
@@ -168,6 +176,20 @@
       click(button);
       await sleep(1500);
       return !isStillOnSignupForm(startUrl);
+    }
+    return false;
+  }
+  async function waitForSignupSubmitProgress(button, startUrl, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+    while (Date.now() < deadline) {
+      await sleep(300);
+      if (!isStillOnSignupForm(startUrl)) return true;
+      if (button && button.isConnected === false) return true;
+      if (button && (
+        button.disabled
+        || String(button.getAttribute?.('aria-disabled') || '').toLowerCase() === 'true'
+        || String(button.getAttribute?.('aria-busy') || '').toLowerCase() === 'true'
+      )) return true;
     }
     return false;
   }
@@ -224,7 +246,9 @@
     return response({ apiKey, label });
   }
   async function execute(action, payload = {}) {
-    if (needsHuman()) return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
+    // 偶发 Cloudflare 人机校验通常 2-5 秒自动通过，先等它放行；超过 10 秒才判定需要人工处理。
+    const humanCheckCleared = await waitForHumanCheckToClear(HUMAN_CHECK_WAIT_TIMEOUT_MS);
+    if (!humanCheckCleared) return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
     if (action === 'submit-signup') return submitSignup(payload);
     if (action === 'enable-free-models') return enableFreeModels();
     if (action === 'create-api-key') return createApiKey(payload);
@@ -239,5 +263,5 @@
       return true;
     });
   }
-  root.MultiPageTokenHarborRegisterPage = { execute, pickSignupSubmitCandidate };
+  root.MultiPageTokenHarborRegisterPage = { execute, pickSignupSubmitCandidate, buildDefaultApiKeyLabel };
 })(typeof self !== 'undefined' ? self : globalThis);

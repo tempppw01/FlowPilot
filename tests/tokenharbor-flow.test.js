@@ -182,9 +182,9 @@ test('Token Harbor creates api keys and appends them one per line to a local fil
   assert.deepEqual(calls.find((item) => item[0] === 'tab').slice(1), [12, { url: 'https://tokenharbor.ai/dashboard/api-keys', active: true }]);
   const pageMessage = calls.find((item) => item[0] === 'page')[1];
   assert.equal(pageMessage.action, 'create-api-key');
-  assert.equal(pageMessage.payload.label, 'FlowPilot q6h6t9mb9');
+  assert.equal(pageMessage.payload.label, 'q6h6t9mb9');
   assert.equal(state.tokenHarborApiKey, 'th-abcdef1234567890abcdef');
-  assert.equal(state.tokenHarborApiKeyLabel, 'FlowPilot q6h6t9mb9');
+  assert.equal(state.tokenHarborApiKeyLabel, 'q6h6t9mb9');
   assert.deepEqual(state.tokenHarborApiKeys, ['th-abcdef1234567890abcdef']);
   assert.equal(state.tokenHarborApiKeyFile, 'FlowPilot/tokenharbor-api-keys.txt');
   assert.equal(state.tokenHarborRegistrationStatus, 'api_key_created');
@@ -311,4 +311,10 @@ test('Token Harbor signup does not click the Sign in or Sign up tabs as the subm
   const form = { contains: () => false };
 
   assert.equal(registerPageApi.pickSignupSubmitCandidate([signInTab, signUpTab], { form }), null);
+});
+
+test('Token Harbor default api key label has no FlowPilot prefix', () => {
+  const label = registerPageApi.buildDefaultApiKeyLabel();
+  assert.doesNotMatch(label, /FlowPilot/i);
+  assert.match(label, /^\d{8}-\d{4}$/);
 });
