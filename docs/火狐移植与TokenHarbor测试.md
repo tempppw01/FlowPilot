@@ -36,6 +36,10 @@
   `webRequest.handlerBehaviorChanged` 同样改为回调/Promise 兼容，避免 Firefox 卡死。
 - `flows/openai/content/openai-auth.js`：新增 `pointerClick` 策略，按
   pointerdown/mousedown/pointerup/mouseup/click 顺序派发事件，替代 CDP 点击。
+- `flows/tokenharbor/background/register-runner.js`：写 key 文件时 Firefox 拒绝
+  `downloads.download` 的 `data:` URL。改成按上下文选择 URL 方案：Firefox 优先用
+  后台事件页创建的 `blob:` URL；Chrome MV3 service worker 没有
+  `URL.createObjectURL`，回退到 `data:` URL。两者互为兜底。
 - `core/flow-kernel/tab-runtime.js`、`flows/kiro/...`、`flows/openai/.../fill-plus-checkout.js`：
   注入时补上兼容层。
 
@@ -117,8 +121,8 @@ node --test tests/browser-compat.test.js tests/firefox-build.test.js
 - **cookie 清理**：步骤 1 走 `cookies.getAll/remove` 或回退 `browsingData.remove`；
   Firefox 下 `origins` 会被兼容成 `hostnames`。观察后台是否有清理报错。
 - **验证链接轮询**：确认事件页回收后轮询能续上（后台若被回收，重新打开侧边栏观察状态）。
-- **API key 下载**：若 Firefox 拦截下载，key 仍保存在 `storage.local`，用 3.4 的
-  控制台片段读取，并标记下载项为「需实测」。
+- **API key 下载**：Firefox 不再用被拒的 `data:` URL，改用 `blob:` URL 下载；
+  若仍被浏览器策略拦截，key 依旧保存在 `storage.local`，可用 3.4 的控制台片段读取。
 - **人机校验**：注册页若出现 Cloudflare/captcha，链路会停在 `needsHuman()`，属预期，需人工完成。
 
 ### 4.4 Chrome 基线对照

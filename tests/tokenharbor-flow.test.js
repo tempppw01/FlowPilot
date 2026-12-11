@@ -18,8 +18,7 @@ function fakeButton(text, extra = {}) {
   };
 }
 
-function createRunner(deps = {}) {
-  const scope = {};
+function createRunner(deps = {}, scope = {}) {
   const api = new Function('self', `${runnerSource}; return self.MultiPageBackgroundTokenHarborRegisterRunner;`)(scope);
   return api.createTokenHarborRegisterRunner(deps);
 }
@@ -215,6 +214,39 @@ test('Token Harbor creates api keys and appends them one per line to a local fil
     decodeURIComponent(lastDownload.url.split(',')[1]),
     'th-abcdef1234567890abcdef\nth-9876543210fedcba9876\nth-thirdkey1234567890abcd'
   );
+});
+
+test('Token Harbor falls back to a blob download when Firefox rejects data: URLs', async () => {
+  const calls = [];
+  let state = { tokenHarborRegisterTabId: 12, tokenHarborEmail: 'q6h6t9mb9@shuaihong.fun' };
+  const runner = createRunner({
+    chrome: {
+      tabs: { get: async (id) => ({ id, url: 'https://tokenharbor.ai/dashboard/api-keys' }), update: async () => {} },
+      downloads: {
+        download: async (options) => {
+          calls.push(options.url);
+          if (options.url.startsWith('data:')) {
+            throw new Error('Error processing url: Error: Access denied for URL: data:text/plain');
+          }
+          return 7;
+        },
+        search: async () => [{ id: 7, filename: '/tmp/FlowPilot/tokenharbor-api-keys.txt' }],
+      },
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+    },
+    completeNodeFromBackground: async () => {},
+    ensureContentScriptReadyOnTab: async () => {},
+    getState: async () => state, getTabId: async () => 12,
+    registerTab: async () => {}, setState: async (patch) => { state = { ...state, ...patch }; },
+    sendToContentScriptResilient: async () => ({ apiKey: 'th-abcdef1234567890abcdef' }),
+    waitForTabStableComplete: async () => {},
+  }, { MultiPageBrowserCompat: { isFirefox: true } });
+
+  await runner.execute({ nodeId: 'tokenharbor-create-api-key' });
+
+  assert.equal(calls.length, 1, 'Firefox should skip the data: URL entirely');
+  assert.ok(calls[0].startsWith('blob:'), `expected a blob URL, got ${calls[0]}`);
+  assert.equal(state.tokenHarborApiKeyFile, '/tmp/FlowPilot/tokenharbor-api-keys.txt');
 });
 
 test('Token Harbor signup honors the configured IMAP mail service and generator', async () => {

@@ -87,8 +87,7 @@
     }
     async function saveApiKeysFile(keys = []) {
       if (typeof chrome?.downloads?.download !== 'function') return '';
-      const url = `data:text/plain;charset=utf-8,${encodeURIComponent(keys.join('\n'))}`;
-      const downloadId = await chrome.downloads.download({ url, filename: API_KEYS_FILE_NAME, conflictAction: 'overwrite', saveAs: false });
+      const downloadId = await downloadTextContent(keys.join('\n'), API_KEYS_FILE_NAME);
       let filePath = API_KEYS_FILE_NAME;
       try {
         if (typeof chrome.downloads.search === 'function' && downloadId !== undefined) {
@@ -99,6 +98,48 @@
         // 查询真实路径失败时保留相对文件名，不影响文件写入结果。
       }
       return filePath;
+    }
+    // Firefox rejects data: URLs in downloads.download, while Chrome MV3 service
+    // workers have no URL.createObjectURL. Try the scheme that fits the current
+    // context first, then fall back to the other one.
+    async function downloadTextContent(content, filename) {
+      const options = { filename, conflictAction: 'overwrite', saveAs: false };
+      const buildDataUrl = () => ({
+        url: `data:text/plain;charset=utf-8,${encodeURIComponent(content)}`,
+        revoke: null,
+      });
+      const buildBlobUrl = () => {
+        if (typeof Blob !== 'function') return null;
+        if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+        try {
+          const objectUrl = URL.createObjectURL(new Blob([content], { type: 'text/plain' }));
+          return {
+            url: objectUrl,
+            revoke: () => { try { URL.revokeObjectURL(objectUrl); } catch (_) { /* ignore */ } },
+          };
+        } catch (_) {
+          return null;
+        }
+      };
+      const preferBlob = typeof self !== 'undefined' && Boolean(self.MultiPageBrowserCompat?.isFirefox);
+      const builders = preferBlob ? [buildBlobUrl, buildDataUrl] : [buildDataUrl, buildBlobUrl];
+      let lastError = null;
+      for (const build of builders) {
+        const target = typeof build === 'function' ? build() : null;
+        if (!target?.url) continue;
+        try {
+          const downloadId = await chrome.downloads.download({ ...options, url: target.url });
+          if (target.revoke) {
+            const timer = setTimeout(target.revoke, 30000);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          }
+          return downloadId;
+        } catch (error) {
+          lastError = error;
+          if (target.revoke) target.revoke();
+        }
+      }
+      throw lastError || new Error('无法写入本地 key 文件。');
     }
     async function loadPersistedApiKeys() {
       if (typeof chrome?.storage?.local?.get !== 'function') return [];
@@ -301,7 +342,7 @@
           const patch = { tokenHarborApiKey: apiKey, tokenHarborApiKeys: keys, tokenHarborApiKeyLabel: clean(result?.label) || apiKeyLabel, tokenHarborApiKeyCreatedAt: Date.now(), tokenHarborApiKeyFile: savedFilePath, tokenHarborRegistrationStatus: 'api_key_created' };
           await log(`步骤 6：已创建 Token Harbor API key：${apiKey}`, 'ok', nodeId);
           if (savedFilePath) await log(`步骤 6：API key 已写入本地文件 ${savedFilePath}，每个 key 一行。`, 'ok', nodeId);
-          else await log('步骤 6：未写入本地 key 文件（缺少 downloads 权限），key 已保存在扩展状态中。', 'warn', nodeId);
+          else await log('步骤 6：未写入本地 key 文件（下载被浏览器拒绝或权限不足），key 已保存在扩展状态中。', 'warn', nodeId);
           await complete(nodeId, patch); return;
         }
         throw new Error(`未知 Token Harbor 注册节点：${nodeId || '(empty)'}`);
