@@ -220,6 +220,7 @@
         autoRunning: phase === 'running'
           || phase === 'waiting_step'
           || phase === 'waiting_email'
+          || phase === 'waiting_human_verification'
           || phase === 'retrying'
           || phase === 'waiting_interval',
         autoRunPhase: phase,

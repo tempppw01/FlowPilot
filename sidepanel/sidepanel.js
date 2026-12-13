@@ -4442,7 +4442,7 @@ function syncAutoRunState(source = {}) {
   const autoRunning = source.autoRunning !== undefined
     ? Boolean(source.autoRunning)
     : (source.autoRunPhase !== undefined || source.phase !== undefined
-      ? ['running', 'waiting_step', 'waiting_email', 'retrying', 'waiting_interval'].includes(phase)
+      ? ['running', 'waiting_step', 'waiting_email', 'waiting_human_verification', 'retrying', 'waiting_interval'].includes(phase)
       : currentAutoRun.autoRunning);
 
   currentAutoRun = {
@@ -4478,7 +4478,7 @@ function isAutoRunLockedPhase() {
 }
 
 function isAutoRunPausedPhase() {
-  return currentAutoRun.phase === 'waiting_email';
+  return ['waiting_email', 'waiting_human_verification'].includes(currentAutoRun.phase);
 }
 
 function isAutoRunWaitingStepPhase() {
@@ -4486,7 +4486,7 @@ function isAutoRunWaitingStepPhase() {
 }
 
 function isAutoRunSourceSyncPhase(phase) {
-  return ['running', 'waiting_step', 'waiting_email', 'retrying', 'waiting_interval'].includes(phase);
+  return ['running', 'waiting_step', 'waiting_email', 'waiting_human_verification', 'retrying', 'waiting_interval'].includes(phase);
 }
 
 function shouldSyncRunCountFromAutoRunSource(source = {}) {
@@ -13757,10 +13757,17 @@ function applyAutoRunStatus(payload = currentAutoRun) {
       break;
     case 'waiting_email':
       autoContinueBar.style.display = 'flex';
+      if (typeof autoHintText !== 'undefined' && autoHintText) autoHintText.textContent = '先自动获取邮箱，或手动粘贴邮箱后再继续';
       btnAutoRun.textContent = `已暂停${runLabel}`;
+      break;
+    case 'waiting_human_verification':
+      autoContinueBar.style.display = 'flex';
+      if (typeof autoHintText !== 'undefined' && autoHintText) autoHintText.textContent = '请在 Token Harbor 注册页完成人机验证，再点击“继续”';
+      btnAutoRun.textContent = `等待验证${runLabel}`;
       break;
     case 'running':
       autoContinueBar.style.display = 'none';
+      if (typeof autoHintText !== 'undefined' && autoHintText) autoHintText.textContent = '先自动获取邮箱，或手动粘贴邮箱后再继续';
       btnAutoRun.textContent = `运行中${runLabel}`;
       break;
     case 'retrying':
@@ -18329,6 +18336,15 @@ btnAutoRun.addEventListener('click', async () => {
 });
 
 btnAutoContinue.addEventListener('click', async () => {
+  if (currentAutoRun.phase === 'waiting_human_verification') {
+    autoContinueBar.style.display = 'none';
+    await sendSidepanelMessage({
+      type: 'RESUME_AUTO_RUN',
+      source: 'sidepanel',
+      payload: { humanVerification: true },
+    });
+    return;
+  }
   const email = inputEmail.value.trim();
   if (!email) {
     showToast(
@@ -22554,7 +22570,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     case 'AUTO_RUN_STATUS': {
       syncLatestState({
-        autoRunning: ['running', 'waiting_step', 'waiting_email', 'retrying', 'waiting_interval'].includes(message.payload.phase),
+        autoRunning: ['running', 'waiting_step', 'waiting_email', 'waiting_human_verification', 'retrying', 'waiting_interval'].includes(message.payload.phase),
         autoRunPhase: message.payload.phase,
         autoRunCurrentRun: message.payload.currentRun,
         autoRunTotalRuns: message.payload.totalRuns,
@@ -22566,7 +22582,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       applyAutoRunStatus(message.payload);
       updateStatusDisplay(latestState);
       updateButtonStates();
-      if (!['running', 'waiting_step', 'waiting_email', 'retrying', 'waiting_interval'].includes(message.payload.phase)) {
+      if (!['running', 'waiting_step', 'waiting_email', 'waiting_human_verification', 'retrying', 'waiting_interval'].includes(message.payload.phase)) {
         scheduleAccountRunHistoryRefresh();
       }
       break;

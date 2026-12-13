@@ -42,18 +42,44 @@ test('Token Harbor registers a six-step signup, free models and api key workflow
 test('Token Harbor step 1 clears only Token Harbor cookies before opening signup', async () => {
   const calls = [];
   const runner = createRunner({
-    chrome: { browsingData: { remove: async (...args) => calls.push(['remove', ...args]) } },
+    chrome: {
+      tabs: {
+        get: async (id) => ({ id, cookieStoreId: 'firefox-container-1' }),
+        reload: async (id) => calls.push(['reload', id]),
+      },
+      cookies: {
+        getAll: async (query) => { calls.push(['getAll', query]); return []; },
+        remove: async (details) => calls.push(['removeCookie', details]),
+      },
+    },
     completeNodeFromBackground: async (nodeId, patch) => calls.push(['complete', nodeId, patch]),
     registerTab: async (...args) => calls.push(['register', ...args]),
     reuseOrCreateTab: async (...args) => { calls.push(['open', ...args]); return 12; },
     setState: async () => {},
   });
   await runner.execute({ nodeId: 'tokenharbor-open-signup' });
-  assert.deepEqual(calls.find(([kind]) => kind === 'remove').slice(1), [
-    { origins: ['https://tokenharbor.ai', 'https://www.tokenharbor.ai'] },
-    { cookies: true },
-  ]);
-  assert.ok(calls.findIndex(([kind]) => kind === 'remove') < calls.findIndex(([kind]) => kind === 'open'));
+  assert.deepEqual(calls.find(([kind]) => kind === 'getAll')[1], {
+    storeId: 'firefox-container-1',
+    url: 'https://tokenharbor.ai/',
+  });
+  assert.equal(calls.some(([kind]) => kind === 'remove'), false);
+  assert.ok(calls.findIndex(([kind]) => kind === 'reload') < calls.findIndex(([kind]) => kind === 'complete'));
+});
+
+test('Token Harbor skips cookie cleanup when the automation tab has no container id', async () => {
+  const calls = [];
+  const runner = createRunner({
+    chrome: {
+      tabs: { get: async (id) => ({ id }), reload: async () => {} },
+      browsingData: { remove: async () => calls.push('global-remove') },
+      cookies: { getAll: async () => calls.push('getAll'), remove: async () => calls.push('removeCookie') },
+    },
+    completeNodeFromBackground: async () => {},
+    reuseOrCreateTab: async () => 12,
+    setState: async () => {},
+  });
+  await runner.execute({ nodeId: 'tokenharbor-open-signup' });
+  assert.deepEqual(calls, []);
 });
 
 test('Token Harbor signup creates an SMSBower mailbox and submits a compliant password', async () => {
@@ -80,6 +106,23 @@ test('Token Harbor signup creates an SMSBower mailbox and submits a compliant pa
   assert.equal(state.tokenHarborEmail, 'test@example.com');
   assert.equal(state.password, 'LongEnoughPassword42!');
   assert.equal(state.tokenHarborRegistrationStatus, 'verification_pending');
+});
+
+test('Token Harbor converts needsHuman into a typed error without swallowing it', async () => {
+  const runner = createRunner({
+    chrome: { tabs: { get: async (id) => ({ id }) } },
+    completeNodeFromBackground: async () => {},
+    getState: async () => ({ tokenHarborRegisterTabId: 12, email: 'test@example.com' }),
+    getTabId: async () => 12,
+    ensureContentScriptReadyOnTab: async () => {},
+    generatePassword: () => 'LongEnoughPassword42!',
+    sendToContentScriptResilient: async () => ({ needsHuman: true, reason: 'captcha_or_human_check', url: 'https://tokenharbor.ai/login?mode=signup' }),
+    waitForTabStableComplete: async () => {},
+  });
+  await assert.rejects(
+    runner.execute({ nodeId: 'tokenharbor-submit-signup' }),
+    (error) => error.code === 'TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED' && error.needsHuman === true
+  );
 });
 
 test('Token Harbor fetches the verification link only from a matching SMSBower activation', async () => {

@@ -24,6 +24,8 @@
       getRunningNodeIds,
       getState,
       hasSavedNodeProgress,
+      isTokenHarborHumanVerificationError,
+      waitForTokenHarborHumanVerification,
       isAddPhoneAuthFailure,
       isDuckDdgDailyLimitFailure,
       isKiroProxyFailure,
@@ -40,6 +42,7 @@
       notifyChromeNotification = async () => false,
       persistAutoRunTimerPlan,
       resetState,
+      resumeTokenHarborHumanVerification,
       runAutoSequenceFromNode,
       runtime,
       setState,
@@ -819,6 +822,49 @@
                 attemptRun,
                 sessionId: 0,
               });
+              break;
+            }
+
+            if (typeof isTokenHarborHumanVerificationError === 'function'
+              && isTokenHarborHumanVerificationError(err)) {
+              const pausedNodeId = String(
+                err?.failedNodeId
+                || (await getState())?.autoRunHumanVerification?.nodeId
+                || ''
+              ).trim();
+              if (!pausedNodeId || typeof waitForTokenHarborHumanVerification !== 'function'
+                || typeof resumeTokenHarborHumanVerification !== 'function') {
+                throw err;
+              }
+
+              // Keep the current attempt alive. The resume action only observes
+              // the page and marks this already-submitted node complete.
+              let resumed = false;
+              while (!resumed) {
+                await waitForTokenHarborHumanVerification(pausedNodeId, err);
+                try {
+                  await resumeTokenHarborHumanVerification(pausedNodeId);
+                  resumed = true;
+                } catch (resumeError) {
+                  if (!isTokenHarborHumanVerificationError(resumeError)) {
+                    throw resumeError;
+                  }
+                  err = resumeError;
+                }
+              }
+              await runAutoSequenceFromNode(pausedNodeId, {
+                targetRun,
+                totalRuns,
+                attemptRuns: attemptRun,
+                continued: true,
+              });
+              roundSummary.status = 'success';
+              roundSummary.finalFailureReason = '';
+              successfulRuns += 1;
+              await setState({
+                autoRunRoundSummaries: serializeAutoRunRoundSummaries(totalRuns, roundSummaries),
+              });
+              await addLog(`=== 第 ${targetRun}/${totalRuns} 轮完成（人工验证后继续成功）===`, 'ok');
               break;
             }
 

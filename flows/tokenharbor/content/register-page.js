@@ -157,16 +157,16 @@
     else if (typeof form?.requestSubmit === 'function') form.requestSubmit();
     else return false;
 
-    if (await waitForSignupSubmitProgress(button, startUrl, 4000)) return true;
-
-    // 注册页可能弹出 Cloudflare 人机校验，通常 2-5 秒自动通过；等它放行后再补一次提交。
-    if (needsHuman() && await waitForHumanCheckToClear(HUMAN_CHECK_WAIT_TIMEOUT_MS)) {
-      if (button && button.isConnected !== false) click(button);
-      else if (typeof form?.requestSubmit === 'function') form.requestSubmit();
-      if (await waitForSignupSubmitProgress(button, startUrl, 6000)) return true;
+    const progress = await waitForSignupSubmitProgress(button, startUrl, 4000);
+    if (progress === 'human') {
+      return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
     }
+    if (progress === true) return true;
 
-    // 按钮点击没生效时，直接提交表单兜底。
+    // 只有确认没有人机校验时才允许使用一次表单提交兜底，避免挑战期间重复提交。
+    if (needsHuman()) {
+      return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
+    }
     if (typeof form?.requestSubmit === 'function') {
       form.requestSubmit();
       await sleep(1500);
@@ -184,6 +184,7 @@
     while (Date.now() < deadline) {
       await sleep(300);
       if (!isStillOnSignupForm(startUrl)) return true;
+      if (needsHuman()) return 'human';
       if (button && button.isConnected === false) return true;
       if (button && (
         button.disabled
@@ -208,8 +209,26 @@
     const button = findSignupSubmitButton(form, emailInput, passwordInput);
     if (!button && typeof form?.requestSubmit !== 'function') throw new Error('当前页面未找到 Create account 按钮。');
     const submitted = await clickSignupSubmit(button, form, startUrl);
+    if (submitted?.needsHuman) return submitted;
     if (!submitted) throw new Error('已点击 Create account，但页面未进入下一步；请确认注册信息或稍后重试。');
     return response({ signupSubmitted: true, email, ageConfirmed });
+  }
+  async function confirmHumanVerification() {
+    const startUrl = location.href;
+    const humanCheckCleared = await waitForHumanCheckToClear(HUMAN_CHECK_WAIT_TIMEOUT_MS);
+    if (!humanCheckCleared) {
+      return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
+    }
+
+    // The original signup request already ran before the pause. This check only
+    // observes navigation/form progress and deliberately does not submit again.
+    const pageProgressed = await waitFor(() => !isStillOnSignupForm(startUrl), 20000, 300);
+    return response({
+      humanVerificationCleared: true,
+      pageProgressed: Boolean(pageProgressed),
+      signupSubmitted: Boolean(pageProgressed),
+      stillOnSignupForm: isStillOnSignupForm(startUrl),
+    });
   }
   async function enableFreeModels() {
     const button = await waitFor(() => findActionByText(/^enable free models$/i), 20000);
@@ -250,6 +269,7 @@
     const humanCheckCleared = await waitForHumanCheckToClear(HUMAN_CHECK_WAIT_TIMEOUT_MS);
     if (!humanCheckCleared) return { needsHuman: true, reason: 'captcha_or_human_check', url: location.href };
     if (action === 'submit-signup') return submitSignup(payload);
+    if (action === 'confirm-human-verification') return confirmHumanVerification();
     if (action === 'enable-free-models') return enableFreeModels();
     if (action === 'create-api-key') return createApiKey(payload);
     throw new Error('不支持的 Token Harbor 页面操作：' + action);

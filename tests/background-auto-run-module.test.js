@@ -183,6 +183,18 @@ test('auto-run controller notifies after all rounds finish', async () => {
   assert.equal(events.statuses.some(({ phase }) => phase === 'complete'), true);
 });
 
+test('auto-run controller parks Token Harbor human verification outside normal retry handling', async () => {
+  const source = fs.readFileSync('background/auto-run-controller.js', 'utf8');
+  const globalScope = {};
+  const api = new Function('self', `${source}; return self.MultiPageBackgroundAutoRunController;`)(globalScope);
+  const sourceText = source;
+  assert.match(sourceText, /isTokenHarborHumanVerificationError/);
+  assert.match(sourceText, /waitForTokenHarborHumanVerification/);
+  assert.match(sourceText, /resumeTokenHarborHumanVerification/);
+  assert.doesNotMatch(sourceText.slice(sourceText.indexOf('if (typeof isTokenHarborHumanVerificationError'), sourceText.indexOf('const parkedByExplicitTimer')), /roundSummary.failureReasons.push/);
+  assert.equal(typeof api.createAutoRunController, 'function');
+});
+
 test('background treats account_deactivated as terminal for fetch-signup-code', () => {
   const source = fs.readFileSync('background.js', 'utf8');
   const blockStart = source.indexOf("if (nodeId === 'fetch-signup-code') {");

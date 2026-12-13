@@ -1688,6 +1688,7 @@ const DEFAULT_STATE = {
   autoRunPhase: 'idle', // 当前自动运行阶段。
   autoRunCurrentRun: 0, // 自动运行当前执行到第几轮。
   autoRunTotalRuns: 1, // 自动运行计划总轮数。
+  autoRunHumanVerification: null,
   autoRunAttemptRun: 0, // 当前轮次的重试序号。
   autoRunSessionId: 0,
   autoRunRoundSummaries: [], // 自动运行轮次摘要。
@@ -10594,6 +10595,83 @@ function isStopError(error) {
   return message === STOP_ERROR_MESSAGE;
 }
 
+function isTokenHarborHumanVerificationError(error) {
+  const message = typeof error === 'string' ? error : error?.message;
+  return error?.code === 'TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED'
+    || Boolean(error?.needsHuman)
+    || String(message || '').startsWith('TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED::');
+}
+
+async function resumeTokenHarborHumanVerification(nodeId) {
+  const state = await getState();
+  const verification = state.autoRunHumanVerification || {};
+  const normalizedNodeId = String(nodeId || verification.nodeId || '').trim();
+  if (!normalizedNodeId) {
+    throw new Error('缺少 Token Harbor 人机验证恢复节点。');
+  }
+  if (!tokenHarborRegisterRunner?.execute) {
+    throw new Error('Token Harbor 人机验证恢复能力尚未就绪。');
+  }
+  await tokenHarborRegisterRunner.execute({
+    ...state,
+    nodeId: normalizedNodeId,
+    humanVerificationResume: true,
+  });
+  return true;
+}
+
+async function waitForTokenHarborHumanVerification(nodeId, error) {
+  const state = await getState();
+  if (!state.autoRunning) {
+    throw error;
+  }
+
+  const currentRun = Number(state.autoRunCurrentRun) || autoRunCurrentRun || 1;
+  const totalRuns = Number(state.autoRunTotalRuns) || autoRunTotalRuns || 1;
+  const attemptRun = Number(state.autoRunAttemptRun) || autoRunAttemptRun || 1;
+  const verification = {
+    nodeId: String(nodeId || '').trim(),
+    url: String(error?.url || '').trim(),
+    reason: String(error?.reason || 'captcha_or_human_check').trim(),
+  };
+
+  await setState({
+    autoRunHumanVerification: verification,
+  });
+  await addLog('自动运行已暂停：请在 Token Harbor 注册页完成人机验证，完成后点击“继续”。', 'warn', {
+    nodeId,
+  });
+  await broadcastAutoRunStatus('waiting_human_verification', {
+    currentRun,
+    totalRuns,
+    attemptRun,
+  });
+
+  return new Promise((resolve, reject) => {
+    humanVerificationWaiter = { resolve, reject };
+  });
+}
+
+async function resumeAutoRunIfWaitingForHumanVerification() {
+  const state = await getState();
+  if (state.autoRunPhase !== 'waiting_human_verification') {
+    return false;
+  }
+
+  const payload = {
+    currentRun: Number(state.autoRunCurrentRun) || autoRunCurrentRun,
+    totalRuns: Number(state.autoRunTotalRuns) || autoRunTotalRuns,
+    attemptRun: Number(state.autoRunAttemptRun) || autoRunAttemptRun,
+  };
+  await setState({ autoRunHumanVerification: null });
+  await broadcastAutoRunStatus('running', payload);
+  if (typeof humanVerificationWaiter !== 'undefined' && humanVerificationWaiter) {
+    humanVerificationWaiter.resolve();
+    humanVerificationWaiter = null;
+  }
+  return true;
+}
+
 function isRetryableContentScriptTransportError(error) {
   const message = String(typeof error === 'string' ? error : error?.message || '');
   return /back\/forward cache|message channel is closed|Receiving end does not exist|port closed before a response was received|A listener indicated an asynchronous response|内容脚本\s+\d+(?:\.\d+)?\s*秒内未响应|did not respond in \d+s|页面刚完成跳转或刷新，内容脚本还没有重新接回|failed to fetch|networkerror|network error|fetch failed|load failed/i.test(message);
@@ -11552,6 +11630,7 @@ function getAutoRunStatusPayload(phase, payload = {}) {
     autoRunning: phase === 'running'
       || phase === 'waiting_step'
       || phase === 'waiting_email'
+      || phase === 'waiting_human_verification'
       || phase === 'retrying'
       || phase === 'waiting_interval',
     autoRunPhase: phase,
@@ -11599,7 +11678,8 @@ function isAutoRunLockedState(state) {
 }
 
 function isAutoRunPausedState(state) {
-  return Boolean(state.autoRunning) && state.autoRunPhase === 'waiting_email';
+  return Boolean(state.autoRunning)
+    && ['waiting_email', 'waiting_human_verification'].includes(state.autoRunPhase);
 }
 
 function getPendingAutoRunTimerPlan(state = {}) {
@@ -12232,6 +12312,7 @@ const nodeWaiters = new Map();
 // Legacy boundary waiters are kept only for callers that still pass a display step.
 const stepWaiters = new Map();
 let resumeWaiter = null;
+let humanVerificationWaiter = null;
 const AUTO_RUN_SIGNAL_COMPLETION_TIMEOUT_MS = 120000;
 const AUTO_RUN_STEP_IDLE_LOG_TIMEOUT_MS = 5 * 60 * 1000;
 const AUTO_RUN_STEP_IDLE_LOG_CHECK_INTERVAL_MS = 5000;
@@ -13082,6 +13163,11 @@ async function requestStop(options = {}) {
     resumeWaiter.reject(new Error(STOP_ERROR_MESSAGE));
     resumeWaiter = null;
   }
+  if (typeof humanVerificationWaiter !== 'undefined' && humanVerificationWaiter) {
+    humanVerificationWaiter.reject(new Error(STOP_ERROR_MESSAGE));
+    humanVerificationWaiter = null;
+  }
+  await setState({ autoRunHumanVerification: null });
 
   await markRunningNodesStopped();
   autoRunActive = false;
@@ -13195,6 +13281,12 @@ async function executeNode(nodeId, options = {}) {
       await setNodeStatus(normalizedNodeId, 'stopped');
       await addLog('已被用户停止', 'warn', { nodeId: normalizedNodeId });
       await appendManualAccountRunRecordIfNeeded(`node:${normalizedNodeId}:stopped`, errorState, getErrorMessage(err));
+      throw err;
+    }
+    if (typeof isTokenHarborHumanVerificationError === 'function'
+      && isTokenHarborHumanVerificationError(err)) {
+      await setNodeStatus(normalizedNodeId, 'paused');
+      await addLog('已暂停，等待在 Token Harbor 注册页完成人机验证后继续', 'warn', { nodeId: normalizedNodeId });
       throw err;
     }
     if (isTerminalSecurityBlockedError(err)) {
@@ -13862,6 +13954,7 @@ const autoRunController = self.MultiPageBackgroundAutoRunController?.createAutoR
   getState,
   getStopRequested: () => stopRequested,
   hasSavedNodeProgress,
+  isTokenHarborHumanVerificationError,
   isAddPhoneAuthFailure,
   isPhoneSmsPlatformRateLimitFailure,
   isPlusCheckoutNonFreeTrialFailure,
@@ -13879,6 +13972,7 @@ const autoRunController = self.MultiPageBackgroundAutoRunController?.createAutoR
   onAutoRunRoundSuccess: (payload = {}) => maybeSwitchIpProxyAfterAutoRunRoundSuccess(payload),
   persistAutoRunTimerPlan,
   resetState,
+  resumeTokenHarborHumanVerification,
   runAutoSequenceFromNode: (...args) => runAutoSequenceFromNode(...args),
   runtime: {
     get: () => ({
@@ -13899,6 +13993,7 @@ const autoRunController = self.MultiPageBackgroundAutoRunController?.createAutoR
   setState,
   sleepWithStop,
   throwIfAutoRunSessionStopped: (sessionId) => throwIfAutoRunSessionStopped(sessionId),
+  waitForTokenHarborHumanVerification,
   waitForRunningNodesToFinish,
   throwIfStopped: () => throwIfStopped(),
   chrome,
@@ -14841,6 +14936,9 @@ async function autoRunLoop(totalRuns, options = {}) {
 async function resumeAutoRun() {
   throwIfStopped();
   const state = await getState();
+  if (state.autoRunPhase === 'waiting_human_verification') {
+    return resumeAutoRunIfWaitingForHumanVerification();
+  }
   if (!state.email) {
     await addLog('无法继续：当前没有邮箱地址，请先在侧边栏填写邮箱。', 'error');
     return false;
@@ -15903,6 +16001,7 @@ const messageRouter = self.MultiPageBackgroundMessageRouter?.createMessageRouter
   probeIpProxyExit,
   resetState,
   resumeAutoRun,
+  resumeAutoRunIfWaitingForHumanVerification,
   selectLuckmailPurchase,
   switchIpProxy,
   changeIpProxyExit,

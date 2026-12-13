@@ -118,12 +118,11 @@ node --test tests/browser-compat.test.js tests/firefox-build.test.js
 
 ### 4.3 Firefox 专项检查点（相对 Chrome 的差异）
 
-- **cookie 清理**：步骤 1 走 `cookies.getAll/remove` 或回退 `browsingData.remove`；
-  Firefox 下 `origins` 会被兼容成 `hostnames`。观察后台是否有清理报错。
+- **cookie 清理**：步骤 1 只通过 `cookies.getAll/remove` 清理当前自动化标签页所属容器中的 Token Harbor cookies；无法确定容器时会跳过清理，避免影响其他 Firefox 容器。
 - **验证链接轮询**：确认事件页回收后轮询能续上（后台若被回收，重新打开侧边栏观察状态）。
 - **API key 下载**：Firefox 不再用被拒的 `data:` URL，改用 `blob:` URL 下载；
   若仍被浏览器策略拦截，key 依旧保存在 `storage.local`，可用 3.4 的控制台片段读取。
-- **人机校验**：注册页若出现 Cloudflare/captcha，链路会停在 `needsHuman()`，属预期，需人工完成。
+- **人机校验**：注册提交只执行一次。检测到 Cloudflare/captcha 后，自动运行进入 `waiting_human_verification`，用户在 Token Harbor 注册页手动完成人机验证，再回到侧栏点击“继续”。继续时只检查页面是否已经推进，不会在挑战期间重复点击或重复提交，也不保证可以减少 Cloudflare 的出现频率。
 
 ### 4.4 Chrome 基线对照
 

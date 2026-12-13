@@ -62,6 +62,7 @@
       getPendingAutoRunTimerPlan,
       getSourceLabel,
       getState,
+      resumeAutoRunIfWaitingForHumanVerification,
       getNodeDefinitionForState,
       getNodeIdsForState,
       getStepIdByNodeIdForState,
@@ -1443,15 +1444,17 @@
         }
 
         case 'RESUME_AUTO_RUN': {
-          const resumeState = await getState();
           clearStopRequest();
           if (message.source === 'sidepanel') {
             await lockAutomationWindowFromMessage(message, sender);
           }
-          if (message.payload.email) {
+          if (message.payload?.email) {
             await setEmailState(message.payload.email);
           }
-          resumeAutoRun().catch((error) => {
+          const resumeTask = message.payload?.humanVerification
+            ? resumeAutoRunIfWaitingForHumanVerification()
+            : resumeAutoRun();
+          resumeTask.catch((error) => {
             handleAutoRunLoopUnhandledError(error).catch(() => {});
           });
           return { ok: true };

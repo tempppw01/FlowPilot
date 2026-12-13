@@ -10,10 +10,7 @@
   const LINK_MAX_ATTEMPTS = 30;
   const LINK_INTERVAL_MS = 5000;
   const TOKENHARBOR_COOKIE_DOMAIN = 'tokenharbor.ai';
-  const TOKENHARBOR_COOKIE_URLS = Object.freeze([
-    'https://tokenharbor.ai/',
-    'https://www.tokenharbor.ai/',
-  ]);
+  const TOKENHARBOR_COOKIE_URLS = Object.freeze(['https://tokenharbor.ai/']);
   function clean(value) { return String(value ?? '').trim(); }
   function errorText(error) { return error instanceof Error ? error.message : clean(error) || 'Unknown error'; }
   function createTokenHarborRegisterRunner(deps = {}) {
@@ -82,8 +79,30 @@
       if (typeof sendToContentScriptResilient !== 'function') throw new Error('Token Harbor 页面通信能力不可用。');
       const result = await sendToContentScriptResilient(SOURCE_ID, { type: 'TOKENHARBOR_EXECUTE_NODE', nodeId, action, payload, source: 'background' }, { timeoutMs: 45000, retryDelayMs: 700 });
       if (result?.error) throw new Error(result.error);
-      if (result?.needsHuman) throw new Error('Token Harbor 页面要求完成人机验证，请在注册页完成验证后重试当前步骤。');
+      if (result?.needsHuman) {
+        const error = new Error('TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED::请在 Token Harbor 注册页完成可见的人机验证，然后点击“继续”。');
+        error.code = 'TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED';
+        error.needsHuman = true;
+        error.reason = result.reason || 'captcha_or_human_check';
+        error.url = result.url || '';
+        throw error;
+      }
       return result || {};
+    }
+    async function confirmHumanVerification(nodeId, current = {}) {
+      const result = await command(nodeId, 'confirm-human-verification');
+      if (nodeId === 'tokenharbor-submit-signup' && !result.signupSubmitted) {
+        throw new Error('人机验证已完成，但注册页仍停留在提交表单；请在注册页确认页面状态后再继续。');
+      }
+      const patch = nodeId === 'tokenharbor-submit-signup'
+        ? {
+          tokenHarborRegistrationStatus: 'verification_pending',
+          tokenHarborPageUrl: result.url || '',
+        }
+        : { tokenHarborPageUrl: result.url || '' };
+      await log(`Token Harbor 人机验证已确认，继续节点 ${nodeId}。`, 'ok', nodeId);
+      await complete(nodeId, patch);
+      return { ...result, resumed: true, ...current };
     }
     async function saveApiKeysFile(keys = []) {
       if (typeof chrome?.downloads?.download !== 'function') return '';
@@ -154,11 +173,18 @@
       if (typeof chrome?.storage?.local?.set !== 'function') return;
       try { await chrome.storage.local.set({ tokenHarborApiKeys: keys }); } catch {}
     }
-    async function clearTokenHarborCookies(nodeId) {
+    async function clearTokenHarborCookies(nodeId, options = {}) {
       const cookies = chrome?.cookies;
       if (cookies?.getAll && cookies?.remove) {
-        const stores = cookies.getAllCookieStores ? await cookies.getAllCookieStores().catch(() => []) : [];
-        const storeIds = stores.length ? stores.map((store) => store.id).filter(Boolean) : [null];
+        const tab = Number.isInteger(options.tabId) && chrome?.tabs?.get
+          ? await chrome.tabs.get(options.tabId).catch(() => null)
+          : null;
+        const storeId = clean(tab?.cookieStoreId);
+        if (!storeId) {
+          await log('步骤 1：未能确定当前自动化标签页的浏览器容器，跳过 cookies 清理以保护其他容器。', 'warn', nodeId);
+          return;
+        }
+        const storeIds = [storeId];
         const queries = storeIds.flatMap((storeId) => TOKENHARBOR_COOKIE_URLS.map((url) => ({ ...(storeId ? { storeId } : {}), url })));
         const lists = await Promise.all(queries.map((query) => cookies.getAll(query).catch(() => [])));
         const unique = new Map();
@@ -172,8 +198,7 @@
         await log(`步骤 1：找到 ${targets.length} 个 Token Harbor cookies，正在清理...`, 'info', nodeId);
         const results = await Promise.allSettled(targets.map((cookie) => {
           const details = { url: `https://${cookie.normalizedDomain}${cookie.path || '/'}`, name: cookie.name };
-          if (cookie.storeId) details.storeId = cookie.storeId;
-          else if (stores.length) details.storeId = stores[0].id;
+          details.storeId = storeId;
           if (cookie.partitionKey) details.partitionKey = cookie.partitionKey;
           return cookies.remove(details);
         }));
@@ -184,23 +209,25 @@
           return domain === TOKENHARBOR_COOKIE_DOMAIN || domain.endsWith(`.${TOKENHARBOR_COOKIE_DOMAIN}`);
         });
         if (remaining.length) throw new Error(`仍有 ${remaining.length} 个 Token Harbor cookies 未能删除${rejected ? `（${rejected} 个删除请求失败）` : ''}，已停止打开注册页面。`);
-        await log(`步骤 1：Token Harbor cookies 清理完成（共处理 ${targets.length} 个）。`, 'info', nodeId);
+        await log(`步骤 1：当前自动化容器中的 Token Harbor cookies 清理完成（共处理 ${targets.length} 个）。`, 'info', nodeId);
         return;
       }
-      if (chrome?.browsingData?.remove) {
-        await chrome.browsingData.remove({ origins: ['https://tokenharbor.ai', 'https://www.tokenharbor.ai'] }, { cookies: true });
-      }
+      await log('步骤 1：当前浏览器不支持按容器清理 Token Harbor cookies，已保留现有会话。', 'warn', nodeId);
     }
     async function execute(state = {}) {
       const nodeId = clean(state.nodeId); throwIfStopped();
       const current = { ...(await getState()), ...state };
       try {
+        if (current.humanVerificationResume) {
+          return confirmHumanVerification(nodeId, current);
+        }
         if (nodeId === 'tokenharbor-open-signup') {
           if (!clean(current.mailProvider)) current.mailProvider = SMSBOWER_MAIL_PROVIDER;
           if (clean(current.mailProvider).toLowerCase() === SMSBOWER_MAIL_PROVIDER) current.smsbowerMailServiceCode = SMSBOWER_MAIL_SERVICE_CODE;
-          await clearTokenHarborCookies(nodeId);
           const tabId = await reuseOrCreateTab(SOURCE_ID, SIGNUP_URL, { inject: TOKENHARBOR_REGISTER_INJECT_FILES, injectSource: SOURCE_ID });
           if (!Number.isInteger(tabId)) throw new Error('无法打开 Token Harbor 注册页。');
+          await clearTokenHarborCookies(nodeId, { tabId });
+          if (chrome?.tabs?.reload) await chrome.tabs.reload(tabId).catch(() => {});
           await registerTab(SOURCE_ID, tabId);
           const patch = { tokenHarborRegisterTabId: tabId, tokenHarborEmail: null, tokenHarborVerificationLink: null, tokenHarborRegistrationStatus: 'started' };
           await log('步骤 1：已打开 Token Harbor 注册页。', 'ok', nodeId); await complete(nodeId, patch); return;
@@ -263,7 +290,10 @@
           await ready(tabId);
           let result = null;
           try { result = await command(nodeId, 'enable-free-models'); }
-          catch (error) { await log(`步骤 3：处理“Enable free models”弹窗失败：${errorText(error)}`, 'warn', nodeId); }
+          catch (error) {
+            if (error?.code === 'TOKENHARBOR_HUMAN_VERIFICATION_REQUIRED' || error?.needsHuman) throw error;
+            await log(`步骤 3：处理“Enable free models”弹窗失败：${errorText(error)}`, 'warn', nodeId);
+          }
           const freeModelsEnabled = Boolean(result?.freeModelsEnabled);
           if (freeModelsEnabled) await log('步骤 3：已点击 “Enable free models”。', 'ok', nodeId);
           else await log('步骤 3：未检测到 “Enable free models” 弹窗（可能已启用或稍后可手动启用），继续后续步骤。', 'warn', nodeId);
